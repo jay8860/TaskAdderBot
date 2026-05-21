@@ -860,7 +860,12 @@ async def handle_core_logic(update: Update, prompt_input: str, is_voice: bool = 
              # Determine MIME type for Gemini
              mime_type = "audio/ogg"
              if file_path.lower().endswith(('.jpg', '.jpeg', '.png', '.webp')):
-                 mime_type = "image/jpeg"
+                 if file_path.lower().endswith(".png"):
+                     mime_type = "image/png"
+                 elif file_path.lower().endswith(".webp"):
+                     mime_type = "image/webp"
+                 else:
+                     mime_type = "image/jpeg"
              elif file_path.lower().endswith('.pdf'):
                  mime_type = "application/pdf"
                  
@@ -1007,12 +1012,29 @@ async def document_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             mime_type = "image/jpeg"
         elif update.message.document:
             file_obj = await update.message.document.get_file()
-            name = update.message.document.file_name
-            if name.lower().endswith('.pdf'):
+            name = (update.message.document.file_name or "").strip()
+            doc_mime = (update.message.document.mime_type or "").strip().lower()
+            lower_name = name.lower()
+            if lower_name.endswith('.pdf') or doc_mime == "application/pdf":
                 file_ext = ".pdf"
                 mime_type = "application/pdf"
+            elif doc_mime.startswith("image/"):
+                # Preserve real image type where possible.
+                if lower_name.endswith(".png") or doc_mime == "image/png":
+                    file_ext = ".png"
+                    mime_type = "image/png"
+                elif lower_name.endswith(".webp") or doc_mime == "image/webp":
+                    file_ext = ".webp"
+                    mime_type = "image/webp"
+                elif lower_name.endswith(".jpeg") or doc_mime == "image/jpeg":
+                    file_ext = ".jpeg"
+                    mime_type = "image/jpeg"
+                else:
+                    file_ext = ".jpg"
+                    mime_type = "image/jpeg"
             else:
-                file_ext = ".jpg" 
+                # Default to jpg for unknown docs that are still images on Telegram.
+                file_ext = ".jpg"
                 mime_type = "image/jpeg"
 
         if not file_obj:
