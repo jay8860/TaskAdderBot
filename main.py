@@ -118,7 +118,18 @@ def _build_pending_tasks_message(person_label: str, tasks: list[dict]) -> str:
 
 
 def _task_lookup_by_number(task_number: str) -> tuple[int | None, dict | None]:
-    lookup = _normalize_text_spaces(task_number or "")
+    raw = _normalize_text_spaces(task_number or "")
+    if not raw:
+        return None, None
+
+    # Accept flexible inputs:
+    # "DMC-001", "DMC 001", "dmc001", "dmc-1"
+    lookup = raw
+    m = re.search(r"\b([A-Za-z]{2,8})\s*[- ]?\s*(\d{1,6})\b", raw)
+    if m:
+        prefix = m.group(1).upper()
+        num = str(int(m.group(2)))  # strips leading zeros safely
+        lookup = f"{prefix}-{num.zfill(3)}"
     if not lookup:
         return None, None
     try:
