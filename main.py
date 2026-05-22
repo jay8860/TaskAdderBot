@@ -117,6 +117,65 @@ def _build_pending_tasks_message(person_label: str, tasks: list[dict]) -> str:
     return "\n".join(lines)
 
 
+def _task_lookup_by_number(task_number: str) -> tuple[int | None, dict | None]:
+    lookup = _normalize_text_spaces(task_number or "")
+    if not lookup:
+        return None, None
+    try:
+        params = {"search": lookup, "t": str(int(datetime.datetime.now().timestamp()))}
+        resp = requests.get(_tasks_list_url(), params=params, timeout=12)
+        if resp.status_code != 200:
+            return None, None
+        try:
+            payload = resp.json() if resp.content else []
+        except Exception:
+            return None, None
+        tasks = payload if isinstance(payload, list) else []
+        exact = [t for t in tasks if str(t.get("task_number") or "").strip().lower() == lookup.lower()]
+        chosen = exact[0] if exact else (tasks[0] if len(tasks) == 1 else None)
+        if not chosen or not chosen.get("id"):
+            return None, None
+        return int(chosen["id"]), chosen
+    except Exception:
+        return None, None
+
+
+async def handle_complete_command(update: Update, raw: str) -> None:
+    text = _normalize_text_spaces(raw or "")
+    if not text:
+        await update.message.reply_text("Type: complete <task-id> (e.g. complete DMC-001)")
+        return
+
+    task_db_id, task_obj = _task_lookup_by_number(text)
+    if not task_db_id:
+        await update.message.reply_text(f"⚠️ Could not find task: {text}")
+        return
+
+    today_iso = datetime.date.today().strftime("%Y-%m-%d")
+    try:
+        put_url = f"{API_URL}{task_db_id}"
+        resp = requests.put(
+            put_url,
+            json={"status": "Completed", "completion_date": today_iso},
+            timeout=12,
+        )
+        if resp.status_code != 200:
+            await update.message.reply_text(f"❌ Complete failed ({resp.status_code}): {resp.text}")
+            return
+    except Exception as exc:
+        await update.message.reply_text(f"❌ Complete error: {exc}")
+        return
+
+    tn = (task_obj.get("task_number") or text).strip()
+    desc = _normalize_text_spaces(task_obj.get("description") or "").strip()
+    if len(desc) > 140:
+        desc = desc[:137].rstrip() + "..."
+    msg = f"✅ Completed {tn}."
+    if desc:
+        msg += f"\n{desc}"
+    await update.message.reply_text(msg)
+
+
 async def handle_check_command(update: Update, query_text: str) -> None:
     raw = _normalize_text_spaces(query_text)
     if not raw:
@@ -1085,6 +1144,9 @@ async def text_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     normalized = _normalize_text_spaces(raw_text)
     if normalized.lower().startswith("check "):
         await handle_check_command(update, normalized[6:])
+        return
+    if normalized.lower().startswith("complete "):
+        await handle_complete_command(update, normalized[9:])
         return
 
     await update.message.reply_text("✍️ Processing...")
