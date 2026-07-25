@@ -67,6 +67,55 @@ EMPLOYEES_API_URL = _ensure_trailing_slash(os.getenv("EMPLOYEES_API_URL", f"{API
 FIELD_VISIT_NOTES_API_URL = os.getenv("FIELD_VISIT_NOTES_API_URL", f"{API_BASE_URL}/field-visits/planning-notes")
 API_URL = TASKS_API_URL  # backward-compatible alias used throughout the file
 
+BOT_USERNAME = os.getenv("BOT_USERNAME", "user")
+BOT_PASSWORD = os.getenv("BOT_PASSWORD", "user123")
+_AUTH_STATE = {"token": None}
+
+
+def _login_for_token() -> str | None:
+    """Log in to the dashboard API and cache the bearer token.
+
+    The dashboard backend now requires a valid Authorization header on every
+    /api/* call (added when the dashboard was rebuilt). This bot previously
+    called the API anonymously, which is why task creation started failing
+    with 401 Unauthorized. Logging in here restores that access.
+    """
+    try:
+        resp = requests.post(
+            f"{API_BASE_URL}/auth/login",
+            json={"username": BOT_USERNAME, "password": BOT_PASSWORD},
+            timeout=12,
+        )
+        if resp.status_code == 200:
+            token = (resp.json() or {}).get("access_token")
+            if token:
+                _AUTH_STATE["token"] = token
+                logging.info(f"Dashboard auth: logged in as '{BOT_USERNAME}'")
+                return token
+        logging.error(f"Dashboard login failed ({resp.status_code}): {resp.text}")
+    except Exception as exc:
+        logging.error(f"Dashboard login error: {exc}")
+    return None
+
+
+def _auth_headers() -> dict:
+    token = _AUTH_STATE.get("token") or _login_for_token()
+    return {"Authorization": f"Bearer {token}"} if token else {}
+
+
+def api_request(method: str, url: str, **kwargs):
+    """requests.<method> wrapper that attaches the dashboard bearer token and
+    transparently re-authenticates once if the cached token is missing/expired."""
+    headers = dict(kwargs.pop("headers", None) or {})
+    headers.update(_auth_headers())
+    resp = requests.request(method, url, headers=headers, **kwargs)
+    if resp.status_code == 401:
+        _AUTH_STATE["token"] = None
+        headers.update(_auth_headers())
+        resp = requests.request(method, url, headers=headers, **kwargs)
+    return resp
+
+
 def _tasks_image_upload_url(task_id: int) -> str:
     return f"{API_BASE_URL}/tasks/{task_id}/image"
 
@@ -134,7 +183,7 @@ def _task_lookup_by_number(task_number: str) -> tuple[int | None, dict | None]:
         return None, None
     try:
         params = {"search": lookup, "t": str(int(datetime.datetime.now().timestamp()))}
-        resp = requests.get(_tasks_list_url(), params=params, timeout=12)
+        resp = api_request("GET", _tasks_list_url(), params=params, timeout=12)
         if resp.status_code != 200:
             return None, None
         try:
@@ -165,7 +214,8 @@ async def handle_complete_command(update: Update, raw: str) -> None:
     today_iso = datetime.date.today().strftime("%Y-%m-%d")
     try:
         put_url = f"{API_URL}{task_db_id}"
-        resp = requests.put(
+        resp = api_request(
+            "PUT",
             put_url,
             json={"status": "Completed", "completion_date": today_iso},
             timeout=12,
@@ -206,7 +256,7 @@ async def handle_check_command(update: Update, query_text: str) -> None:
             "t": str(int(datetime.datetime.now().timestamp())),
         }
         url = _tasks_list_url()
-        resp = requests.get(url, params=params, timeout=12)
+        resp = api_request("GET", url, params=params, timeout=12)
         if resp.status_code != 200:
             await update.message.reply_text(f"⚠️ Couldn't fetch tasks ({resp.status_code}).")
             return
@@ -335,7 +385,7 @@ def generate_with_gemini(contents):
 def fetch_raw_officers():
     try:
         logging.info(f"Fetching officers from {EMPLOYEES_API_URL}")
-        response = requests.get(EMPLOYEES_API_URL, timeout=8)
+        response = api_request("GET", EMPLOYEES_API_URL, timeout=8)
         if response.status_code == 200:
             payload = response.json()
             if isinstance(payload, list):
@@ -409,16 +459,16 @@ def normalize_to_display_name(officers, assigned_name):
         if not isinstance(e, dict):
             continue
         # Check Display Name Tokens
-            disp = (e.get('display_username') or e.get('display_name') or "").strip()
-            disp_tokens = set(disp.lower().split())
-            if target_tokens == disp_tokens:
-                 return disp
-        
+        disp = (e.get('display_username') or e.get('display_name') or "").strip()
+        disp_tokens = set(disp.lower().split())
+        if target_tokens == disp_tokens:
+            return disp
+
         # Check Name Tokens
-            name = e.get('name', '').strip()
-            name_tokens = set(name.lower().split())
-            if target_tokens == name_tokens:
-                 return e.get('display_username') or e.get('display_name') or name
+        name = e.get('name', '').strip()
+        name_tokens = set(name.lower().split())
+        if target_tokens == name_tokens:
+            return e.get('display_username') or e.get('display_name') or name
 
     # 4. Partial Match (Relaxed - if user says "Aditya" and we have "Aditya DMF")
     # Only if target matches a significant part of the name
@@ -581,7 +631,7 @@ def append_to_field_visit_notepad(note_line: str) -> tuple[bool, str]:
         return False, "No field visit note text found."
 
     try:
-        current_resp = requests.get(FIELD_VISIT_NOTES_API_URL, timeout=12)
+        current_resp = api_request("GET", FIELD_VISIT_NOTES_API_URL, timeout=12)
         current_note = ""
         current_home_base = "Collectorate, Dantewada"
         if current_resp.status_code == 200:
@@ -594,7 +644,8 @@ def append_to_field_visit_notepad(note_line: str) -> tuple[bool, str]:
             existing_lines.append(line)
         updated_note = "\n".join(existing_lines)
 
-        save_resp = requests.put(
+        save_resp = api_request(
+            "PUT",
             FIELD_VISIT_NOTES_API_URL,
             json={"note_text": updated_note, "home_base": current_home_base},
             timeout=12,
@@ -646,7 +697,7 @@ def _resolve_task_db_id(legacy_ref: str | None, task_number: str | None) -> tupl
         return None, task_number
 
     try:
-        resp = requests.get(API_URL, params={"search": lookup}, timeout=12)
+        resp = api_request("GET", API_URL, params={"search": lookup}, timeout=12)
         if resp.status_code != 200:
             logging.error(f"Task lookup failed ({resp.status_code}): {resp.text}")
             return None, task_number
@@ -816,7 +867,7 @@ def _upload_task_image(task_id: int, image_path: str) -> str | None:
     try:
         url = _tasks_image_upload_url(task_id)
         with open(image_path, "rb") as f:
-            res = requests.post(url, files={"image": f}, timeout=20)
+            res = api_request("POST", url, files={"image": f}, timeout=20)
         if res.status_code == 200:
             payload = res.json() or {}
             return payload.get("image_url") or None
@@ -830,7 +881,7 @@ def _upload_task_image(task_id: int, image_path: str) -> str | None:
 async def process_task_creation(update: Update, task_data: dict, officers_list: list, suppress_error: bool = False, local_image_path: str | None = None):
     """Helper to push task to API and handle notification flow."""
     try:
-        response = requests.post(API_URL, json=task_data, timeout=12)
+        response = api_request("POST", API_URL, json=task_data, timeout=12)
         
         if response.status_code == 200 or response.status_code == 201:
             created_task = response.json()
@@ -1025,7 +1076,7 @@ async def handle_core_logic(update: Update, prompt_input: str, is_voice: bool = 
         elif intent == "QUERY":
             await update.message.reply_text("🔎 Searching database...")
             # Fetch all tasks for context
-            resp = requests.get(API_URL, timeout=12)
+            resp = api_request("GET", API_URL, timeout=12)
             if resp.status_code == 200:
                 all_tasks = resp.json()
                 context_tasks = all_tasks[-100:] 
@@ -1225,7 +1276,7 @@ async def handle_reply_logic(update: Update, context: ContextTypes.DEFAULT_TYPE)
         if action == "DELETE":
             # Call Delete API
             del_url = f"{API_URL}{task_db_id}" # e.g. .../tasks/123
-            resp = requests.delete(del_url, timeout=12)
+            resp = api_request("DELETE", del_url, timeout=12)
             if resp.status_code == 200:
                 await update.message.reply_text(f"🗑️ **Task {task_display_id} Deleted.**")
             else:
@@ -1251,7 +1302,7 @@ async def handle_reply_logic(update: Update, context: ContextTypes.DEFAULT_TYPE)
 
             # Call Update API (PUT)
             put_url = f"{API_URL}{task_db_id}"
-            resp = requests.put(put_url, json=updates, timeout=12)
+            resp = api_request("PUT", put_url, json=updates, timeout=12)
             
             if resp.status_code == 200:
                 # Do not depend on JSON bodies (some deployments return empty/HTML on success).
