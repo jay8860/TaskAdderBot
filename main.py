@@ -553,18 +553,41 @@ _ASSIGNEE_SPLIT_RE = re.compile(
 )
 
 
-def split_two_assignees(raw_text: str) -> tuple[str, str | None]:
+def split_assignees(raw_text: str) -> list[str]:
     """
-    Split an assignee string like "Dharam and Anurag DPM" into two names.
-    Returns (first_name, second_name) or (original_text, None) if there is no connector.
+    Split an assignee string like "Dharam and Anurag DPM and Nakul" on
+    connectors ("and", "&", "aur", "और", "तथा", "एवं", commas) into N names.
+    Returns a single-element list (the original text) when there is no
+    connector, and [] for empty input. Callers must validate parts beyond the
+    first against the employee list before adopting the split (see
+    _expand_assignee_text) so designations containing "and"-like words don't
+    get mangled.
     """
     text = _normalize_text_spaces(raw_text or "")
     if not text:
-        return "", None
+        return []
     parts = [p.strip() for p in _ASSIGNEE_SPLIT_RE.split(text) if p and p.strip()]
-    if len(parts) >= 2:
-        return parts[0], parts[1]
-    return text, None
+    return parts if parts else [text]
+
+
+def _expand_assignee_text(raw_officers: list, raw_text: str) -> list[str]:
+    """
+    Guarded split: adopt a multi-way split only if EVERY part beyond the first
+    resolves to a real employee id. Otherwise return the original text as one
+    candidate, preserving the old two-assignee caution (e.g. "Dharam and
+    Anurag DPM" stays whole if "Anurag DPM" is not a real employee).
+    """
+    text = _normalize_text_spaces(raw_text or "")
+    if not text:
+        return []
+    parts = split_assignees(text)
+    if len(parts) <= 1:
+        return [text]
+    for extra in parts[1:]:
+        _, probe_id = resolve_employee_assignment_from_free_text(raw_officers, extra)
+        if not probe_id:
+            return [text]
+    return parts
 
 
 def _normalize_text_for_match(value: str) -> str:
@@ -910,15 +933,33 @@ async def process_task_creation(update: Update, task_data: dict, officers_list: 
         if response.status_code == 200 or response.status_code == 201:
             created_task = response.json()
             task_id = created_task.get("id")
-            assigned_to = created_task.get('assigned_employee_name') or created_task.get('assigned_agency')
-            secondary_assigned = (
-                created_task.get('secondary_assigned_employee_display_username')
-                or created_task.get('secondary_assigned_employee_name')
-                or (secondary_display_hint if task_data.get('secondary_assigned_employee_id') else None)
-            )
-            assigned_line = assigned_to or 'Unassigned'
-            if secondary_assigned:
-                assigned_line = f"{assigned_line} + {secondary_assigned}"
+
+            # Preferred: server-provided ordered "assignees" list (N-assignee API).
+            assignee_names = []
+            for a in created_task.get('assignees') or []:
+                if isinstance(a, dict):
+                    n = a.get('display_username') or a.get('name')
+                    if n:
+                        assignee_names.append(n)
+            if not assignee_names:
+                # Fallback for older responses without "assignees".
+                assigned_to = created_task.get('assigned_employee_name') or created_task.get('assigned_agency')
+                if assigned_to:
+                    assignee_names.append(assigned_to)
+                secondary_assigned = (
+                    created_task.get('secondary_assigned_employee_display_username')
+                    or created_task.get('secondary_assigned_employee_name')
+                    or (secondary_display_hint if task_data.get('secondary_assigned_employee_id') else None)
+                )
+                if secondary_assigned:
+                    assignee_names.append(secondary_assigned)
+
+            if len(assignee_names) > 1:
+                assigned_block = "👤 **Assigned:**\n" + "\n".join(
+                    f"{i}. {name}" for i, name in enumerate(assignee_names, 1)
+                )
+            else:
+                assigned_block = f"👤 **Assigned:** {assignee_names[0] if assignee_names else 'Unassigned'}"
             task_name = (created_task.get('description') or task_data.get('description') or '').strip() or 'No description'
 
             reply = (
@@ -926,7 +967,7 @@ async def process_task_creation(update: Update, task_data: dict, officers_list: 
                 f"🆔 **Task ID:** {created_task.get('task_number')}\n"
                 f"🗄️ **DB ID:** {created_task.get('id')}\n"
                 f"📝 **Task Name:** {task_name}\n"
-                f"👤 **Assigned:** {assigned_line}\n"
+                f"{assigned_block}\n"
                 f"📅 **Deadline:** {created_task.get('deadline_date') or 'No Deadline'}"
             )
 
@@ -992,10 +1033,11 @@ async def handle_core_logic(update: Update, prompt_input: str, is_voice: bool = 
        - "description": The ACTUAL task content. 
          * CRITICAL: Must be a full sentence. 
          * NEVER return generic labels like "Task 1". 
-       - "assigned_agency": ONLY the "Official Display Name" from the list (part AFTER '->').
-         * Use "Steno" if unclear or no match found.
-         * If the user mentions TWO people for the same task (names joined by connectors like "and", "&", "aur", "और", "तथा", "एवं", or a comma between two names), put ONLY the FIRST person's Official Display Name here.
-       - "secondary_assigned_agency": OPTIONAL. ONLY when the user mentions TWO people for the same task, put the SECOND person's Official Display Name (from the list) here. If only one person is mentioned, omit this field or use null. NEVER put both names in one field.
+       - "assigned_agencies": a JSON list of "Official Display Name" values from the list (part AFTER '->'), in the ORDER the people are mentioned.
+         * If the user mentions MULTIPLE people for the same task (names joined by connectors like "and", "&", "aur", "और", "तथा", "एवं", or commas), put EACH person's Official Display Name as a SEPARATE list item, preserving the order mentioned. There is no limit on how many.
+         * If only ONE person is mentioned, return a list with that single Official Display Name.
+         * Use ["Steno"] if unclear or no match found.
+         * NEVER join multiple names into one string.
        - "deadline_date": YYYY-MM-DD.
        - "priority": "High" ONLY if user says "Urgent" or "High Priority". Otherwise "Normal".
     4. FOR "QUERY": Extract search parameters into a JSON object.
@@ -1067,21 +1109,28 @@ async def handle_core_logic(update: Update, prompt_input: str, is_voice: bool = 
                 success = False
                 original_desc = task_desc
                 
-                # Pre-processing fields
-                primary_raw = task_data.get('assigned_agency')
-                secondary_raw = task_data.pop('secondary_assigned_agency', None)
+                # Pre-processing fields — collect assignee candidates (N assignees supported).
+                raw_candidates = []
+                agencies_field = task_data.pop('assigned_agencies', None)
+                if isinstance(agencies_field, str):
+                    agencies_field = [agencies_field]
+                if isinstance(agencies_field, list):
+                    raw_candidates.extend(str(a).strip() for a in agencies_field if a and str(a).strip())
+                # Backward safety: merge legacy fields if the model still returns them.
+                for legacy in (task_data.get('assigned_agency'), task_data.pop('secondary_assigned_agency', None)):
+                    if legacy and str(legacy).strip():
+                        val = str(legacy).strip()
+                        if val.lower() not in {c.lower() for c in raw_candidates}:
+                            raw_candidates.append(val)
 
-                # Deterministic fallback: Gemini may return both names in one field
-                # (e.g. "Dharam and Anurag DPM"). Split on connectors and adopt the
-                # split only if the second part resolves to a real employee.
-                if not secondary_raw and primary_raw:
-                    first_part, second_part = split_two_assignees(primary_raw)
-                    if second_part:
-                        _, probe_id = resolve_employee_assignment_from_free_text(raw_officers, second_part)
-                        if probe_id:
-                            primary_raw = first_part
-                            secondary_raw = second_part
+                # Deterministic fallback: names may still arrive joined in one string
+                # (e.g. "Dharam and Anurag DPM and Nakul"). Split on connectors and
+                # adopt the split only if every extra part resolves to a real employee.
+                candidates = []
+                for cand in raw_candidates:
+                    candidates.extend(_expand_assignee_text(raw_officers, cand))
 
+                primary_raw = candidates[0] if candidates else None
                 assigned_agency, assigned_employee_id = resolve_employee_assignment(raw_officers, primary_raw)
                 if not assigned_employee_id:
                     inferred_disp, inferred_id = infer_employee_by_topic(raw_officers, task_desc or "")
@@ -1091,13 +1140,21 @@ async def handle_core_logic(update: Update, prompt_input: str, is_voice: bool = 
                 task_data['assigned_agency'] = assigned_agency or primary_raw
                 task_data['assigned_employee_id'] = assigned_employee_id
 
-                # Secondary assignee (dual assignment support)
-                if secondary_raw:
-                    secondary_display, secondary_id = resolve_employee_assignment_from_free_text(raw_officers, secondary_raw)
-                    if secondary_id and secondary_id != assigned_employee_id:
-                        task_data['secondary_assigned_employee_id'] = secondary_id
-                        # Display hint only; popped before POST in process_task_creation.
-                        task_data['secondary_assigned_agency'] = secondary_display or secondary_raw
+                # Additional assignees (unlimited, ordered, deduped)
+                assignee_ids = [assigned_employee_id] if assigned_employee_id else []
+                extra_display_hints = []
+                for extra in candidates[1:]:
+                    extra_display, extra_id = resolve_employee_assignment_from_free_text(raw_officers, extra)
+                    if extra_id and extra_id not in assignee_ids:
+                        assignee_ids.append(extra_id)
+                        extra_display_hints.append(extra_display or extra)
+                if len(assignee_ids) >= 2:
+                    # Legacy compat; the server also derives these from assigned_employee_ids.
+                    task_data['secondary_assigned_employee_id'] = assignee_ids[1]
+                    # Display hint only; popped before POST in process_task_creation.
+                    task_data['secondary_assigned_agency'] = extra_display_hints[0]
+                if assignee_ids:
+                    task_data['assigned_employee_ids'] = assignee_ids
                 task_data['priority'] = normalize_priority(task_data.get('priority'))
                 task_data['source'] = "VoiceBot"
                 task_data['allocated_date'] = today_str
@@ -1306,7 +1363,7 @@ async def handle_reply_logic(update: Update, context: ContextTypes.DEFAULT_TYPE)
     - If "change date", "assign to X", "fix typo", "rename to Y", return JSON: {{ "action": "UPDATE", "fields": {{ ... }} }}
       * IMPORTANT: If the user provides a new Title, Name, or Content, map it to "description" (Task Name column).
       * Map comment-like additions to "steno_comment".
-      * Map to "assigned_agency" if user mentions a person/role.
+      * Map to "assigned_agency" if user mentions a person/role. If the user mentions MULTIPLE people (joined by "and", "&", "aur", "और", "तथा", "एवं", or commas), instead put ALL their names, in order, in "assigned_agencies" as a JSON list of strings.
       * Map to "deadline_date" (YYYY-MM-DD) if user mentions a date.
       * If user says "Change to: X", assume X is the new Task Name ("description").
       
@@ -1344,24 +1401,29 @@ async def handle_reply_logic(update: Update, context: ContextTypes.DEFAULT_TYPE)
                 await update.message.reply_text("⚠️ No changes detected.")
                 return
                 
-            # Normalize Assigned Agency if present
-            secondary_display_note = None
-            if "assigned_agency" in updates:
+            # Normalize Assigned Agency if present (N assignees supported)
+            extra_display_names = []
+            agencies_field = updates.pop("assigned_agencies", None)
+            if "assigned_agency" in updates or agencies_field:
                 raw_officers = fetch_raw_officers()
-                raw_assignee_text = updates["assigned_agency"]
-                secondary_text = updates.pop("secondary_assigned_agency", None)
+                raw_candidates = []
+                if isinstance(agencies_field, str):
+                    agencies_field = [agencies_field]
+                if isinstance(agencies_field, list):
+                    raw_candidates.extend(str(a).strip() for a in agencies_field if a and str(a).strip())
+                for legacy in (updates.get("assigned_agency"), updates.pop("secondary_assigned_agency", None)):
+                    if legacy and str(legacy).strip():
+                        val = str(legacy).strip()
+                        if val.lower() not in {c.lower() for c in raw_candidates}:
+                            raw_candidates.append(val)
 
-                # Support "assign to Dharam and Anurag" — split on connectors,
-                # keep the split only if the second part resolves to an employee.
-                primary_text = raw_assignee_text
-                if not secondary_text:
-                    first_part, second_part = split_two_assignees(raw_assignee_text)
-                    if second_part:
-                        _, probe_id = resolve_employee_assignment_from_free_text(raw_officers, second_part)
-                        if probe_id:
-                            primary_text = first_part
-                            secondary_text = second_part
+                # Support "assign to Dharam and Anurag and Nakul" — split on
+                # connectors, keep the split only if the extra parts resolve.
+                candidates = []
+                for cand in raw_candidates:
+                    candidates.extend(_expand_assignee_text(raw_officers, cand))
 
+                primary_text = candidates[0] if candidates else ""
                 assigned_agency, assigned_employee_id = resolve_employee_assignment_from_free_text(raw_officers, primary_text)
                 if not assigned_employee_id:
                     inferred_disp, inferred_id = infer_employee_by_topic(raw_officers, updates.get("description") or "")
@@ -1371,11 +1433,16 @@ async def handle_reply_logic(update: Update, context: ContextTypes.DEFAULT_TYPE)
                 updates["assigned_agency"] = assigned_agency
                 updates["assigned_employee_id"] = assigned_employee_id
 
-                if secondary_text:
-                    sec_disp, sec_id = resolve_employee_assignment_from_free_text(raw_officers, secondary_text)
-                    if sec_id and sec_id != assigned_employee_id:
-                        updates["secondary_assigned_employee_id"] = sec_id
-                        secondary_display_note = sec_disp or secondary_text
+                assignee_ids = [assigned_employee_id] if assigned_employee_id else []
+                for extra in candidates[1:]:
+                    extra_display, extra_id = resolve_employee_assignment_from_free_text(raw_officers, extra)
+                    if extra_id and extra_id not in assignee_ids:
+                        assignee_ids.append(extra_id)
+                        extra_display_names.append(extra_display or extra)
+                if len(assignee_ids) >= 2:
+                    updates["secondary_assigned_employee_id"] = assignee_ids[1]
+                if assignee_ids:
+                    updates["assigned_employee_ids"] = assignee_ids
 
             # Call Update API (PUT)
             put_url = f"{API_URL}{task_db_id}"
@@ -1386,14 +1453,17 @@ async def handle_reply_logic(update: Update, context: ContextTypes.DEFAULT_TYPE)
                 # Prefer echoing the user's requested changes.
                 new_name = (updates.get("description") or "").strip()
                 new_agency = (updates.get("assigned_agency") or "").strip()
-                if new_agency and secondary_display_note:
-                    new_agency = f"{new_agency} + {secondary_display_note}"
                 new_deadline = (updates.get("deadline_date") or "").strip()
 
                 lines = [f"📝 **Task {task_display_id} Updated!**"]
                 if new_name:
                     lines.append(f"📌 **Task Name:** {new_name}")
-                if new_agency:
+                if new_agency and extra_display_names:
+                    all_names = [new_agency] + extra_display_names
+                    lines.append(
+                        "👤 **Assigned:**\n" + "\n".join(f"{i}. {n}" for i, n in enumerate(all_names, 1))
+                    )
+                elif new_agency:
                     lines.append(f"👤 **Assigned:** {new_agency}")
                 if new_deadline:
                     lines.append(f"📅 **Deadline:** {new_deadline}")
