@@ -5,6 +5,7 @@ import re
 import json
 import requests
 import datetime
+import difflib
 import base64
 from io import BytesIO
 from urllib.parse import urlsplit, urlunsplit
@@ -829,6 +830,12 @@ _MONTH_NAME_TO_NUM = {
     "oct": 10, "october": 10, "nov": 11, "november": 11, "dec": 12, "december": 12,
 }
 
+_WEEKDAY_NAME_TO_NUM = {
+    "monday": 0, "mon": 0, "tuesday": 1, "tue": 1, "tues": 1,
+    "wednesday": 2, "wed": 2, "thursday": 3, "thu": 3, "thurs": 3,
+    "friday": 4, "fri": 4, "saturday": 5, "sat": 5, "sunday": 6, "sun": 6,
+}
+
 
 def _resolve_event_date_text(value: str, today: "datetime.date | None" = None) -> str | None:
     """Resolve a date expression (already-ISO, or free text like '28th of July',
@@ -841,6 +848,28 @@ def _resolve_event_date_text(value: str, today: "datetime.date | None" = None) -
         return None
 
     today = today or datetime.date.today()
+
+    lowered_text = text.lower().rstrip(".,;:")
+    relative_day_map = {
+        "today": 0,
+        "tonight": 0,
+        "tomorrow": 1,
+        "tmrw": 1,
+        "tmr": 1,
+        "day after tomorrow": 2,
+    }
+    if lowered_text in relative_day_map:
+        return (today + datetime.timedelta(days=relative_day_map[lowered_text])).strftime("%Y-%m-%d")
+
+    weekday_pattern = "|".join(sorted(_WEEKDAY_NAME_TO_NUM.keys(), key=len, reverse=True))
+    weekday_match = re.match(r"^(next\s+|this\s+|coming\s+)?(" + weekday_pattern + r")$", lowered_text)
+    if weekday_match:
+        modifier = (weekday_match.group(1) or "").strip()
+        target_weekday = _WEEKDAY_NAME_TO_NUM[weekday_match.group(2)]
+        days_ahead = (target_weekday - today.weekday()) % 7
+        if modifier == "next" and days_ahead == 0:
+            days_ahead = 7
+        return (today + datetime.timedelta(days=days_ahead)).strftime("%Y-%m-%d")
 
     iso_match = re.match(r"^(\d{4})-(\d{1,2})-(\d{1,2})$", text)
     if iso_match:
@@ -909,6 +938,50 @@ def _parse_time_to_24h(value: str) -> str | None:
     if not (0 <= hour <= 23 and 0 <= minute <= 59):
         return None
     return f"{hour:02d}:{minute:02d}"
+
+
+_VAGUE_TIME_PERIOD_TO_HOUR = {
+    "morning": 10,
+    "afternoon": 14,
+    "evening": 17,
+    "night": 19,
+    "tonight": 19,
+    "noon": 12,
+    "midday": 12,
+    "midnight": 0,
+}
+
+
+def _approx_hour_from_time_text(value: str) -> int | None:
+    """Best-effort extraction of an approximate hour (0-23) from a time
+    expression, used only for scoring/tie-breaking when matching events —
+    handles exact times ('5 PM', '17:00') as well as vague periods of day
+    ('morning', 'afternoon', 'around 5 PM')."""
+    text = _normalize_text_spaces(value or "").lower()
+    if not text:
+        return None
+
+    exact = _parse_time_to_24h(text)
+    if exact:
+        try:
+            return int(exact.split(":")[0])
+        except Exception:
+            pass
+
+    m = re.search(r"\b(\d{1,2})(?::(\d{2}))?\s*(am|pm)\b", text, flags=re.IGNORECASE)
+    if m:
+        parsed = _parse_time_to_24h(m.group(0))
+        if parsed:
+            try:
+                return int(parsed.split(":")[0])
+            except Exception:
+                pass
+
+    for period, hour in _VAGUE_TIME_PERIOD_TO_HOUR.items():
+        if period in text:
+            return hour
+
+    return None
 
 
 def _duration_minutes_between(start_hhmm: str, end_hhmm: str | None, default_minutes: int = 60) -> int:
@@ -1542,6 +1615,262 @@ async def handle_new_event_command(update: Update, text_after_trigger: str) -> N
     await update.message.reply_text("\n\n".join(parts), parse_mode='Markdown')
 
 
+_DELETE_EVENT_TRIGGER_RE = re.compile(r"^delete\s+event\b\s*[-:.,]*\s*", flags=re.IGNORECASE)
+
+
+def _title_similarity_score(keyword: str, title: str) -> float:
+    """Forgiving title similarity in [0, 1]: blends SequenceMatcher ratio with
+    token overlap, and gives a strong bonus for clean substring matches (e.g.
+    "health meeting" vs "Health review meeting")."""
+    kw = (keyword or "").strip().lower()
+    ttl = (title or "").strip().lower()
+    if not kw or not ttl:
+        return 0.0
+
+    ratio = difflib.SequenceMatcher(None, kw, ttl).ratio()
+    kw_tokens = set(re.findall(r"[a-z0-9]+", kw))
+    ttl_tokens = set(re.findall(r"[a-z0-9]+", ttl))
+    overlap = (len(kw_tokens & ttl_tokens) / len(kw_tokens)) if kw_tokens else 0.0
+
+    score = (0.55 * ratio) + (0.45 * overlap)
+    if kw in ttl or ttl in kw:
+        score = max(score, 0.9)
+    return min(score, 1.0)
+
+
+def _score_delete_event_candidate(event: dict, keyword: str, resolved_date: str | None, approx_hour: int | None) -> dict:
+    """Scores a single Planner event as a candidate for a fuzzy delete-event
+    request. Title similarity is the primary signal; an exact date match (when
+    a date was given) is a strong secondary signal; time-of-day proximity is
+    only a minor tie-breaker."""
+    title_score = _title_similarity_score(keyword, event.get("title") or "")
+
+    date_score = 0.0
+    event_date = event.get("date") or ""
+    if resolved_date:
+        if event_date == resolved_date:
+            date_score = 1.0
+        else:
+            try:
+                d1 = datetime.datetime.strptime(event_date, "%Y-%m-%d").date()
+                d2 = datetime.datetime.strptime(resolved_date, "%Y-%m-%d").date()
+                date_score = 0.3 if abs((d1 - d2).days) <= 1 else 0.0
+            except Exception:
+                date_score = 0.0
+
+    time_score = 0.0
+    if approx_hour is not None:
+        try:
+            event_hour = int(str(event.get("time_slot") or "").split(":")[0])
+            diff = min(abs(event_hour - approx_hour), 24 - abs(event_hour - approx_hour))
+            time_score = max(0.0, 1.0 - (diff / 12.0))
+        except Exception:
+            time_score = 0.0
+
+    title_weight = 0.55
+    date_weight = 0.30 if resolved_date else 0.0
+    time_weight = 0.15 if approx_hour is not None else 0.0
+    used_weight = title_weight + date_weight + time_weight or 1.0
+    total_score = (
+        (title_score * title_weight) + (date_score * date_weight) + (time_score * time_weight)
+    ) / used_weight
+
+    return {
+        "event": event,
+        "total_score": total_score,
+        "title_score": title_score,
+        "date_score": date_score,
+        "time_score": time_score,
+    }
+
+
+def _rank_delete_event_candidates(events: list, keyword: str, resolved_date: str | None, approx_hour: int | None) -> list:
+    scored = [
+        _score_delete_event_candidate(e, keyword, resolved_date, approx_hour)
+        for e in (events or []) if isinstance(e, dict)
+    ]
+    scored.sort(key=lambda s: s["total_score"], reverse=True)
+    return scored
+
+
+def _format_delete_candidate_line(idx: int, scored: dict) -> str:
+    ev = scored["event"]
+    date_disp = ev.get("date") or ""
+    try:
+        d = datetime.datetime.strptime(date_disp, "%Y-%m-%d").date()
+        date_disp = d.strftime("%d %b %Y")
+    except Exception:
+        pass
+    time_disp = ev.get("time_slot") or "?"
+    title = ev.get("title") or "(untitled)"
+    return f"{idx}. {title} — {date_disp} at {time_disp}"
+
+
+async def handle_delete_event_command(update: Update, text_after_trigger: str) -> None:
+    """Fuzzy-matches a Planner event described approximately in free text
+    (title/keyword + rough date + rough time-of-day) and deletes it via the
+    dashboard API. Apple Calendar-synced events (is_locked=true) are surfaced
+    as not deletable rather than force-deleted. When multiple candidates are
+    similarly plausible, asks the user to be more specific instead of
+    guess-deleting."""
+    raw = _normalize_text_spaces(text_after_trigger or "")
+    if not raw:
+        await update.message.reply_text(
+            "Type: Delete event - <describe the event>, e.g. "
+            "\"Delete event - Education Review meeting on 28th July around 5 PM\""
+        )
+        return
+
+    today = datetime.date.today()
+    today_str = today.strftime("%Y-%m-%d")
+    year_str = today.year
+
+    prompt = (
+        "You are a smart scheduling assistant. Today is " + today_str + " (Year " + str(year_str) + ").\n\n"
+        "The user wants to DELETE a Planner event that they describe approximately, not by exact ID.\n"
+        "From their message below, extract:\n"
+        "  \"keyword\": the event title/topic to search for (e.g. \"Education Review meeting\").\n"
+        "  \"date_text\": the raw date phrase mentioned (e.g. \"28th July\", \"tomorrow\", \"next Monday\"), "
+        "or null if no date was mentioned. Do NOT resolve it yourself — return the phrase as-is.\n"
+        "  \"time_text\": the raw approximate time phrase mentioned (e.g. \"around 5 PM\", \"afternoon\", "
+        "\"morning\"), or null if no time was mentioned.\n\n"
+        "User's message:\n\"" + raw + "\"\n\n"
+        "Return ONLY a JSON object, e.g.:\n"
+        "{\"keyword\": \"...\", \"date_text\": \"...\" or null, \"time_text\": \"...\" or null}"
+    )
+
+    try:
+        result = generate_with_gemini(prompt)
+        response_text = (getattr(result, "text", None) or "").strip()
+        if response_text.startswith("```json"):
+            response_text = response_text[7:-3].strip()
+        elif response_text.startswith("```"):
+            response_text = response_text[3:-3].strip()
+        parsed = json.loads(response_text)
+    except Exception as exc:
+        logging.error(f"Delete event parse error: {exc}")
+        await update.message.reply_text(f"❌ Couldn't understand that delete request: {exc}")
+        return
+
+    if not isinstance(parsed, dict):
+        await update.message.reply_text("⚠️ I couldn't understand which event to delete from that message.")
+        return
+
+    keyword = (parsed.get("keyword") or "").strip() or raw
+    date_text = (parsed.get("date_text") or "").strip()
+    time_text = (parsed.get("time_text") or "").strip()
+
+    resolved_date = _resolve_event_date_text(date_text, today=today) if date_text else None
+    approx_hour = _approx_hour_from_time_text(time_text) if time_text else None
+
+    if resolved_date:
+        try:
+            center = datetime.datetime.strptime(resolved_date, "%Y-%m-%d").date()
+        except Exception:
+            center = today
+        start_date = (center - datetime.timedelta(days=1)).strftime("%Y-%m-%d")
+        end_date = (center + datetime.timedelta(days=1)).strftime("%Y-%m-%d")
+    else:
+        start_date = today_str
+        end_date = (today + datetime.timedelta(days=30)).strftime("%Y-%m-%d")
+
+    planner_url = f"{API_BASE_URL}/planner/"
+    try:
+        resp = api_request("GET", planner_url, params={"start_date": start_date, "end_date": end_date}, timeout=12)
+        if resp.status_code != 200:
+            await update.message.reply_text(
+                f"❌ Couldn't fetch events to search ({resp.status_code}: {(resp.text or '')[:120]})."
+            )
+            return
+        events = resp.json()
+        if not isinstance(events, list):
+            events = []
+    except Exception as exc:
+        logging.error(f"Delete event fetch error: {exc}")
+        await update.message.reply_text(f"❌ Error fetching events: {exc}")
+        return
+
+    if not events:
+        await update.message.reply_text(
+            "⚠️ No matching event found — I couldn't find any events in that date range. "
+            "Try checking the date and re-typing, e.g. \"Delete event - <title> on <date>\"."
+        )
+        return
+
+    ranked = _rank_delete_event_candidates(events, keyword, resolved_date, approx_hour)
+    relevant = [
+        s for s in ranked
+        if s["title_score"] >= 0.2 or (resolved_date and s["date_score"] >= 1.0 and s["title_score"] >= 0.1)
+    ]
+
+    if not relevant:
+        await update.message.reply_text(
+            "⚠️ No matching event found for that description. Please check the date/title and try again."
+        )
+        return
+
+    best = relevant[0]
+    second = relevant[1] if len(relevant) > 1 else None
+    is_clear_best = (
+        second is None
+        or (best["total_score"] - second["total_score"] >= 0.15 and best["total_score"] >= 0.45)
+    )
+
+    if not is_clear_best:
+        lines = [_format_delete_candidate_line(i, s) for i, s in enumerate(relevant[:4], 1)]
+        await update.message.reply_text(
+            "🤔 I found multiple possible matches and don't want to guess wrong:\n"
+            + "\n".join(lines)
+            + "\n\nPlease reply with a more specific description (e.g. include the exact date) "
+            "so I can delete the right one."
+        )
+        return
+
+    event = best["event"]
+    title = event.get("title") or "(untitled)"
+    date_disp = event.get("date") or ""
+    try:
+        d = datetime.datetime.strptime(date_disp, "%Y-%m-%d").date()
+        date_disp = d.strftime("%d %b %Y")
+    except Exception:
+        pass
+    time_disp = event.get("time_slot") or "?"
+
+    if event.get("is_locked"):
+        await update.message.reply_text(
+            f"🔒 \"{title}\" on {date_disp} at {time_disp} was synced in from Apple Calendar, "
+            "so it's read-only and can't be deleted from here."
+        )
+        return
+
+    event_id = event.get("id")
+    if not event_id:
+        await update.message.reply_text("❌ Found a matching event but it has no ID — can't delete it.")
+        return
+
+    try:
+        del_resp = api_request("DELETE", f"{API_BASE_URL}/planner/{event_id}", timeout=12)
+        if del_resp.status_code == 200:
+            await update.message.reply_text(
+                f"🗑️ **Event deleted**\n\"{title}\" — {date_disp} at {time_disp}", parse_mode='Markdown'
+            )
+        elif del_resp.status_code == 404:
+            await update.message.reply_text("⚠️ That event was already gone (not found).")
+        elif del_resp.status_code == 400:
+            try:
+                detail = (del_resp.json() or {}).get("detail") or ""
+            except Exception:
+                detail = del_resp.text or ""
+            await update.message.reply_text(f"🔒 Can't delete \"{title}\": {detail or 'read-only event'}.")
+        else:
+            await update.message.reply_text(
+                f"❌ Delete failed ({del_resp.status_code}: {(del_resp.text or '')[:150]})."
+            )
+    except Exception as exc:
+        logging.error(f"Delete event error: {exc}")
+        await update.message.reply_text(f"❌ Error deleting event: {exc}")
+
+
 async def text_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     # Treat replies as edits when the replied-to message contains a task identifier,
     # even if the reply target is not the bot (users often reply to their own message bubble).
@@ -1561,6 +1890,10 @@ async def text_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     new_event_match = _NEW_EVENT_TRIGGER_RE.match(normalized)
     if new_event_match:
         await handle_new_event_command(update, normalized[new_event_match.end():])
+        return
+    delete_event_match = _DELETE_EVENT_TRIGGER_RE.match(normalized)
+    if delete_event_match:
+        await handle_delete_event_command(update, normalized[delete_event_match.end():])
         return
     if normalized.lower().startswith("check "):
         await handle_check_command(update, normalized[6:])
