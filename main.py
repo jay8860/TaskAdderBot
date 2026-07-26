@@ -822,6 +822,112 @@ def _parse_date_text_to_iso(value: str) -> str | None:
     return None
 
 
+_MONTH_NAME_TO_NUM = {
+    "jan": 1, "january": 1, "feb": 2, "february": 2, "mar": 3, "march": 3,
+    "apr": 4, "april": 4, "may": 5, "jun": 6, "june": 6, "jul": 7, "july": 7,
+    "aug": 8, "august": 8, "sep": 9, "sept": 9, "september": 9,
+    "oct": 10, "october": 10, "nov": 11, "november": 11, "dec": 12, "december": 12,
+}
+
+
+def _resolve_event_date_text(value: str, today: "datetime.date | None" = None) -> str | None:
+    """Resolve a date expression (already-ISO, or free text like '28th of July',
+    'July 28', '28 July 2026') into an ISO YYYY-MM-DD string. Assumes the
+    current year when no year is given, rolling over to next year only if
+    that would place the date clearly in the past (keeps near-term meeting
+    scheduling predictable)."""
+    text = _normalize_text_spaces(value or "")
+    if not text:
+        return None
+
+    today = today or datetime.date.today()
+
+    iso_match = re.match(r"^(\d{4})-(\d{1,2})-(\d{1,2})$", text)
+    if iso_match:
+        try:
+            y, m, d = int(iso_match.group(1)), int(iso_match.group(2)), int(iso_match.group(3))
+            return datetime.date(y, m, d).strftime("%Y-%m-%d")
+        except Exception:
+            pass
+
+    generic = _parse_date_text_to_iso(text)
+    if generic:
+        return generic
+
+    # "28th of July", "28 July", "July 28th", optionally with an explicit year.
+    cleaned = re.sub(r"\b(\d+)(st|nd|rd|th)\b", r"\1", text, flags=re.IGNORECASE)
+    cleaned = cleaned.replace(" of ", " ")
+
+    m = re.match(r"^(\d{1,2})\s+([A-Za-z]+)(?:\s+(\d{4}))?$", cleaned, flags=re.IGNORECASE)
+    if m:
+        day, month_name, year = m.group(1), m.group(2), m.group(3)
+    else:
+        m = re.match(r"^([A-Za-z]+)\s+(\d{1,2})(?:\s+(\d{4}))?$", cleaned, flags=re.IGNORECASE)
+        if not m:
+            return None
+        month_name, day, year = m.group(1), m.group(2), m.group(3)
+
+    month_num = _MONTH_NAME_TO_NUM.get(month_name.lower())
+    if not month_num:
+        return None
+    try:
+        day_num = int(day)
+        year_num = int(year) if year else today.year
+        candidate = datetime.date(year_num, month_num, day_num)
+        if not year and (today - candidate).days > 210:
+            # Assuming the current year would put this far in the past —
+            # the user almost certainly means next year.
+            candidate = datetime.date(year_num + 1, month_num, day_num)
+        return candidate.strftime("%Y-%m-%d")
+    except Exception:
+        return None
+
+
+def _parse_time_to_24h(value: str) -> str | None:
+    """Normalize a time expression ('5 PM', '5:00 PM', '17:00', '5pm') into
+    24-hour 'HH:MM'. Returns None if it can't be parsed."""
+    text = _normalize_text_spaces(value or "").upper().replace(".", "")
+    if not text:
+        return None
+
+    m24 = re.match(r"^(\d{1,2}):(\d{2})$", text)
+    if m24:
+        h, mnt = int(m24.group(1)), int(m24.group(2))
+        if 0 <= h <= 23 and 0 <= mnt <= 59:
+            return f"{h:02d}:{mnt:02d}"
+
+    m = re.match(r"^(\d{1,2})(?::(\d{2}))?\s*(AM|PM)$", text)
+    if not m:
+        return None
+    hour = int(m.group(1))
+    minute = int(m.group(2)) if m.group(2) else 0
+    meridiem = m.group(3)
+    if hour == 12:
+        hour = 0
+    if meridiem == "PM":
+        hour += 12
+    if not (0 <= hour <= 23 and 0 <= minute <= 59):
+        return None
+    return f"{hour:02d}:{minute:02d}"
+
+
+def _duration_minutes_between(start_hhmm: str, end_hhmm: str | None, default_minutes: int = 60) -> int:
+    """Minutes between two HH:MM 24-hour times. Falls back to default_minutes
+    when end is missing, unparseable, or would produce a non-positive /
+    overnight span (per spec: treat overnight as invalid -> default)."""
+    if not end_hhmm or not start_hhmm:
+        return default_minutes
+    try:
+        sh, sm = [int(x) for x in start_hhmm.split(":")]
+        eh, em = [int(x) for x in end_hhmm.split(":")]
+        delta = (eh * 60 + em) - (sh * 60 + sm)
+        if delta <= 0:
+            return default_minutes
+        return delta
+    except Exception:
+        return default_minutes
+
+
 def _deterministic_reply_intent(user_text: str) -> dict | None:
     text = _normalize_text_spaces(user_text)
     lowered = text.lower()
@@ -1301,6 +1407,141 @@ async def document_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     finally:
         if 'file_path' in locals() and os.path.exists(file_path): os.remove(file_path)
 
+_NEW_EVENT_TRIGGER_RE = re.compile(r"^new\s+event\b\s*[-:.,]*\s*", flags=re.IGNORECASE)
+
+
+def _format_event_confirmation_line(idx: int, ev: dict, total: int) -> str:
+    date_disp = ev.get("date", "") or ""
+    try:
+        d = datetime.datetime.strptime(date_disp, "%Y-%m-%d").date()
+        date_disp = d.strftime("%d %b")
+    except Exception:
+        pass
+
+    start = ev.get("time_slot", "") or ""
+    end_disp = "?"
+    try:
+        sh, sm = [int(x) for x in start.split(":")]
+        total_min = sh * 60 + sm + int(ev.get("duration_minutes") or 60)
+        eh, em = divmod(total_min % (24 * 60), 60)
+        end_disp = f"{eh:02d}:{em:02d}"
+    except Exception:
+        pass
+
+    title = ev.get("title") or "Meeting"
+    prefix = f"{idx}. " if total > 1 else ""
+    return f"{prefix}{title} — {date_disp}, {start}–{end_disp}"
+
+
+async def handle_new_event_command(update: Update, text_after_trigger: str) -> None:
+    """Parses one or more meetings out of free text (via Gemini) and creates
+    them as Confirmed events on the dashboard Planner (/planner/). Apple
+    Calendar sync is already handled downstream via the dashboard's ICS feed
+    — this function's only job is to POST correctly-shaped events."""
+    raw = _normalize_text_spaces(text_after_trigger or "")
+    if not raw:
+        await update.message.reply_text(
+            "Type: New event - <describe one or more meetings>, e.g. "
+            "\"New event - schedule a meeting from 5 PM to 6:30 PM on 28th of July, called Education Review meeting\""
+        )
+        return
+
+    today = datetime.date.today()
+    today_str = today.strftime("%Y-%m-%d")
+    year_str = today.year
+
+    prompt = (
+        "You are a smart scheduling assistant. Today is " + today_str + " (Year " + str(year_str) + ").\n\n"
+        "Extract every distinct meeting/event mentioned in the user's message below into a JSON list.\n"
+        "For EACH event, return an object with:\n"
+        "  \"title\": short event title/name. If no explicit name is given, invent a short reasonable one "
+        "(e.g. \"Meeting with Education Department\").\n"
+        "  \"date\": the event's date, resolved to \"YYYY-MM-DD\" using today's date/year above for any "
+        "relative or partial date phrase (e.g. \"28th of July\" -> the correct ISO date this year, "
+        "or next year only if that date has clearly already passed this year).\n"
+        "  \"start_time\": the start time in 24-hour \"HH:MM\" format.\n"
+        "  \"end_time\": the end time in 24-hour \"HH:MM\" format, or null if no end time was mentioned.\n"
+        "  \"venue\": a venue/location string if one is clearly mentioned, else null.\n"
+        "  \"attendees\": a short string describing who the meeting is with (e.g. \"Education Department\"), "
+        "else null. Do not invent attendees if none are mentioned.\n\n"
+        "User's message:\n\"" + raw + "\"\n\n"
+        "Return ONLY a JSON list, e.g.:\n"
+        "[{\"title\": \"...\", \"date\": \"YYYY-MM-DD\", \"start_time\": \"HH:MM\", \"end_time\": \"HH:MM\" or null, "
+        "\"venue\": null, \"attendees\": \"...\"}]"
+    )
+
+    try:
+        result = generate_with_gemini(prompt)
+        response_text = (getattr(result, "text", None) or "").strip()
+        if response_text.startswith("```json"):
+            response_text = response_text[7:-3].strip()
+        elif response_text.startswith("```"):
+            response_text = response_text[3:-3].strip()
+        parsed = json.loads(response_text)
+    except Exception as exc:
+        logging.error(f"New event parse error: {exc}")
+        await update.message.reply_text(f"❌ Couldn't understand that event request: {exc}")
+        return
+
+    events_raw = parsed if isinstance(parsed, list) else [parsed]
+    events_raw = [e for e in events_raw if isinstance(e, dict)]
+    if not events_raw:
+        await update.message.reply_text("⚠️ I couldn't find any events to schedule in that message.")
+        return
+
+    prepared = []
+    for e in events_raw:
+        date_iso = _resolve_event_date_text(e.get("date") or "", today=today) or today_str
+        start_24 = _parse_time_to_24h(e.get("start_time") or "") or "10:00"
+        end_24 = _parse_time_to_24h(e.get("end_time") or "") if e.get("end_time") else None
+        duration = _duration_minutes_between(start_24, end_24, default_minutes=60)
+
+        venue = (e.get("venue") or "").strip() or None
+        attendees = (e.get("attendees") or "").strip() or None
+
+        title = (e.get("title") or "").strip()
+        if not title:
+            hint = attendees or venue
+            title = f"Meeting with {hint}" if hint else "Meeting"
+
+        prepared.append({
+            "title": title,
+            "date": date_iso,
+            "time_slot": start_24,
+            "duration_minutes": duration,
+            "event_type": "meeting",
+            "status": "Confirmed",
+            "venue": venue,
+            "attendees": attendees,
+        })
+
+    planner_url = f"{API_BASE_URL}/planner/"
+    created_lines = []
+    failed_lines = []
+    for i, ev in enumerate(prepared, 1):
+        payload = {k: v for k, v in ev.items() if v is not None}
+        try:
+            resp = api_request("POST", planner_url, json=payload, timeout=12)
+            if resp.status_code in (200, 201):
+                created_lines.append(_format_event_confirmation_line(i, ev, len(prepared)))
+            else:
+                body = (resp.text or "")[:120]
+                failed_lines.append(f"{i}. {ev.get('title')} — failed ({resp.status_code}: {body})")
+        except Exception as exc:
+            failed_lines.append(f"{i}. {ev.get('title')} — error: {exc}")
+
+    parts = []
+    if created_lines:
+        header = "✅ **Event scheduled**" if len(created_lines) == 1 else f"✅ **{len(created_lines)} event(s) scheduled**"
+        parts.append(header + "\n" + "\n".join(created_lines))
+    if failed_lines:
+        parts.append("⚠️ **Failed to schedule:**\n" + "\n".join(failed_lines))
+    if not parts:
+        parts.append("❌ No events could be scheduled.")
+
+    await update.message.reply_text("\n\n".join(parts), parse_mode='Markdown')
+
+
 async def text_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     # Treat replies as edits when the replied-to message contains a task identifier,
     # even if the reply target is not the bot (users often reply to their own message bubble).
@@ -1317,6 +1558,10 @@ async def text_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     raw_text = update.message.text or ""
     normalized = _normalize_text_spaces(raw_text)
+    new_event_match = _NEW_EVENT_TRIGGER_RE.match(normalized)
+    if new_event_match:
+        await handle_new_event_command(update, normalized[new_event_match.end():])
+        return
     if normalized.lower().startswith("check "):
         await handle_check_command(update, normalized[6:])
         return
