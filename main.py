@@ -545,6 +545,28 @@ def resolve_employee_assignment_from_free_text(officers: list, raw_text: str):
     return disp, emp_id
 
 
+# NOTE: Devanagari connectors use whitespace delimiters instead of \b because
+# combining marks (e.g. the vowel sign in "तथा") are not \w in Python's re.
+_ASSIGNEE_SPLIT_RE = re.compile(
+    r"\s*(?:\b(?:and|aur)\b|[&,])\s*|\s+(?:और|तथा|एवं)\s+",
+    flags=re.IGNORECASE,
+)
+
+
+def split_two_assignees(raw_text: str) -> tuple[str, str | None]:
+    """
+    Split an assignee string like "Dharam and Anurag DPM" into two names.
+    Returns (first_name, second_name) or (original_text, None) if there is no connector.
+    """
+    text = _normalize_text_spaces(raw_text or "")
+    if not text:
+        return "", None
+    parts = [p.strip() for p in _ASSIGNEE_SPLIT_RE.split(text) if p and p.strip()]
+    if len(parts) >= 2:
+        return parts[0], parts[1]
+    return text, None
+
+
 def _normalize_text_for_match(value: str) -> str:
     return re.sub(r"[^a-z0-9]+", " ", (value or "").lower()).strip()
 
@@ -881,20 +903,30 @@ def _upload_task_image(task_id: int, image_path: str) -> str | None:
 async def process_task_creation(update: Update, task_data: dict, officers_list: list, suppress_error: bool = False, local_image_path: str | None = None):
     """Helper to push task to API and handle notification flow."""
     try:
+        # Display hint only — not part of the API schema, so pop before POSTing.
+        secondary_display_hint = task_data.pop('secondary_assigned_agency', None)
         response = api_request("POST", API_URL, json=task_data, timeout=12)
-        
+
         if response.status_code == 200 or response.status_code == 201:
             created_task = response.json()
             task_id = created_task.get("id")
             assigned_to = created_task.get('assigned_employee_name') or created_task.get('assigned_agency')
+            secondary_assigned = (
+                created_task.get('secondary_assigned_employee_display_username')
+                or created_task.get('secondary_assigned_employee_name')
+                or (secondary_display_hint if task_data.get('secondary_assigned_employee_id') else None)
+            )
+            assigned_line = assigned_to or 'Unassigned'
+            if secondary_assigned:
+                assigned_line = f"{assigned_line} + {secondary_assigned}"
             task_name = (created_task.get('description') or task_data.get('description') or '').strip() or 'No description'
-            
+
             reply = (
                 f"✅ **Task Created!**\n\n"
                 f"🆔 **Task ID:** {created_task.get('task_number')}\n"
                 f"🗄️ **DB ID:** {created_task.get('id')}\n"
                 f"📝 **Task Name:** {task_name}\n"
-                f"👤 **Assigned:** {assigned_to or 'Unassigned'}\n"
+                f"👤 **Assigned:** {assigned_line}\n"
                 f"📅 **Deadline:** {created_task.get('deadline_date') or 'No Deadline'}"
             )
 
@@ -962,6 +994,8 @@ async def handle_core_logic(update: Update, prompt_input: str, is_voice: bool = 
          * NEVER return generic labels like "Task 1". 
        - "assigned_agency": ONLY the "Official Display Name" from the list (part AFTER '->').
          * Use "Steno" if unclear or no match found.
+         * If the user mentions TWO people for the same task (names joined by connectors like "and", "&", "aur", "और", "तथा", "एवं", or a comma between two names), put ONLY the FIRST person's Official Display Name here.
+       - "secondary_assigned_agency": OPTIONAL. ONLY when the user mentions TWO people for the same task, put the SECOND person's Official Display Name (from the list) here. If only one person is mentioned, omit this field or use null. NEVER put both names in one field.
        - "deadline_date": YYYY-MM-DD.
        - "priority": "High" ONLY if user says "Urgent" or "High Priority". Otherwise "Normal".
     4. FOR "QUERY": Extract search parameters into a JSON object.
@@ -1034,14 +1068,36 @@ async def handle_core_logic(update: Update, prompt_input: str, is_voice: bool = 
                 original_desc = task_desc
                 
                 # Pre-processing fields
-                assigned_agency, assigned_employee_id = resolve_employee_assignment(raw_officers, task_data.get('assigned_agency'))
+                primary_raw = task_data.get('assigned_agency')
+                secondary_raw = task_data.pop('secondary_assigned_agency', None)
+
+                # Deterministic fallback: Gemini may return both names in one field
+                # (e.g. "Dharam and Anurag DPM"). Split on connectors and adopt the
+                # split only if the second part resolves to a real employee.
+                if not secondary_raw and primary_raw:
+                    first_part, second_part = split_two_assignees(primary_raw)
+                    if second_part:
+                        _, probe_id = resolve_employee_assignment_from_free_text(raw_officers, second_part)
+                        if probe_id:
+                            primary_raw = first_part
+                            secondary_raw = second_part
+
+                assigned_agency, assigned_employee_id = resolve_employee_assignment(raw_officers, primary_raw)
                 if not assigned_employee_id:
                     inferred_disp, inferred_id = infer_employee_by_topic(raw_officers, task_desc or "")
                     if inferred_id:
                         assigned_agency = inferred_disp or assigned_agency
                         assigned_employee_id = inferred_id
-                task_data['assigned_agency'] = assigned_agency or task_data.get('assigned_agency')
+                task_data['assigned_agency'] = assigned_agency or primary_raw
                 task_data['assigned_employee_id'] = assigned_employee_id
+
+                # Secondary assignee (dual assignment support)
+                if secondary_raw:
+                    secondary_display, secondary_id = resolve_employee_assignment_from_free_text(raw_officers, secondary_raw)
+                    if secondary_id and secondary_id != assigned_employee_id:
+                        task_data['secondary_assigned_employee_id'] = secondary_id
+                        # Display hint only; popped before POST in process_task_creation.
+                        task_data['secondary_assigned_agency'] = secondary_display or secondary_raw
                 task_data['priority'] = normalize_priority(task_data.get('priority'))
                 task_data['source'] = "VoiceBot"
                 task_data['allocated_date'] = today_str
@@ -1289,9 +1345,24 @@ async def handle_reply_logic(update: Update, context: ContextTypes.DEFAULT_TYPE)
                 return
                 
             # Normalize Assigned Agency if present
+            secondary_display_note = None
             if "assigned_agency" in updates:
                 raw_officers = fetch_raw_officers()
-                assigned_agency, assigned_employee_id = resolve_employee_assignment_from_free_text(raw_officers, updates["assigned_agency"])
+                raw_assignee_text = updates["assigned_agency"]
+                secondary_text = updates.pop("secondary_assigned_agency", None)
+
+                # Support "assign to Dharam and Anurag" — split on connectors,
+                # keep the split only if the second part resolves to an employee.
+                primary_text = raw_assignee_text
+                if not secondary_text:
+                    first_part, second_part = split_two_assignees(raw_assignee_text)
+                    if second_part:
+                        _, probe_id = resolve_employee_assignment_from_free_text(raw_officers, second_part)
+                        if probe_id:
+                            primary_text = first_part
+                            secondary_text = second_part
+
+                assigned_agency, assigned_employee_id = resolve_employee_assignment_from_free_text(raw_officers, primary_text)
                 if not assigned_employee_id:
                     inferred_disp, inferred_id = infer_employee_by_topic(raw_officers, updates.get("description") or "")
                     if inferred_id:
@@ -1299,6 +1370,12 @@ async def handle_reply_logic(update: Update, context: ContextTypes.DEFAULT_TYPE)
                         assigned_employee_id = inferred_id
                 updates["assigned_agency"] = assigned_agency
                 updates["assigned_employee_id"] = assigned_employee_id
+
+                if secondary_text:
+                    sec_disp, sec_id = resolve_employee_assignment_from_free_text(raw_officers, secondary_text)
+                    if sec_id and sec_id != assigned_employee_id:
+                        updates["secondary_assigned_employee_id"] = sec_id
+                        secondary_display_note = sec_disp or secondary_text
 
             # Call Update API (PUT)
             put_url = f"{API_URL}{task_db_id}"
@@ -1309,6 +1386,8 @@ async def handle_reply_logic(update: Update, context: ContextTypes.DEFAULT_TYPE)
                 # Prefer echoing the user's requested changes.
                 new_name = (updates.get("description") or "").strip()
                 new_agency = (updates.get("assigned_agency") or "").strip()
+                if new_agency and secondary_display_note:
+                    new_agency = f"{new_agency} + {secondary_display_note}"
                 new_deadline = (updates.get("deadline_date") or "").strip()
 
                 lines = [f"📝 **Task {task_display_id} Updated!**"]
