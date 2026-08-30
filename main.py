@@ -1212,11 +1212,13 @@ async def handle_core_logic(update: Update, prompt_input: str, is_voice: bool = 
        - "description": The ACTUAL task content. 
          * CRITICAL: Must be a full sentence. 
          * NEVER return generic labels like "Task 1". 
+       - CONSOLIDATION RULE: When a single letter/document/image raises multiple distinct asks that concern the SAME location, school, Gram Panchayat, beneficiary, or subject AND would go to the SAME assigned officer/department, combine them into ONE task with a single combined description joined naturally (e.g. "Request for levelling of the ground + library + toilet in Government Primary and Secondary School Dodki, including associated labor work."). Only create SEPARATE tasks when the asks concern a different location/subject, clearly belong to a different department/officer, or are otherwise unrelated issues. Use judgement — don't over-split a letter that is really one composite request.
        - "assigned_agencies": a JSON list of "Official Display Name" values from the list (part AFTER '->'), in the ORDER the people are mentioned.
          * If the user mentions MULTIPLE people for the same task (names joined by connectors like "and", "&", "aur", "और", "तथा", "एवं", or commas), put EACH person's Official Display Name as a SEPARATE list item, preserving the order mentioned. There is no limit on how many.
          * If only ONE person is mentioned, return a list with that single Official Display Name.
          * Use ["Steno"] if unclear or no match found.
          * NEVER join multiple names into one string.
+         * ASSIGNMENT OVERRIDE: If the user's own caption/note/voice instruction (as opposed to the document/photo content itself) explicitly names who to assign this to (e.g. "assign to Tanuja", "give this to DEO", "isko Ramesh ko de do"), ALWAYS use that name instead of whatever the document's content or letterhead would otherwise suggest. Only infer the assignee from the document's own subject-matter when the user's caption/note does not specify anyone.
        - "deadline_date": YYYY-MM-DD.
        - "priority": "High" ONLY if user says "Urgent" or "High Priority". Otherwise "Normal".
     4. FOR "QUERY": Extract search parameters into a JSON object.
@@ -1246,7 +1248,22 @@ async def handle_core_logic(update: Update, prompt_input: str, is_voice: bool = 
                  mime_type = "application/pdf"
                  
              myfile = genai.upload_file(file_path, mime_type=mime_type)
-             result = generate_with_gemini([myfile, intent_prompt])
+             caption_text = (prompt_input or "").strip()
+             prompt_for_file = intent_prompt
+             if caption_text and mime_type != "audio/ogg":
+                 # For photo/document uploads, the caption is a separate note from
+                 # the user (not part of the letter itself) — most often it carries
+                 # an explicit assignment instruction or extra context. Surface it
+                 # clearly so the ASSIGNMENT OVERRIDE rule above can actually apply;
+                 # previously this caption was silently dropped and never reached
+                 # the model at all.
+                 prompt_for_file += (
+                     "\n\nUSER'S OWN CAPTION SENT ALONGSIDE THIS FILE (this is NOT part of the "
+                     "document/photo itself — it is the user's separate instruction, e.g. who to "
+                     "assign this to, or extra context). Apply the ASSIGNMENT OVERRIDE rule above "
+                     "if it names an assignee:\n\"" + caption_text + "\""
+                 )
+             result = generate_with_gemini([myfile, prompt_for_file])
         else:
              result = generate_with_gemini("Analyze this command: \"" + prompt_input + "\"\n\n" + intent_prompt)
              
