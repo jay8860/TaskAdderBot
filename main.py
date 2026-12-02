@@ -12,7 +12,8 @@ from urllib.parse import urlsplit, urlunsplit
 from dotenv import load_dotenv
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.ext import ApplicationBuilder, ContextTypes, CommandHandler, MessageHandler, CallbackQueryHandler, filters
-import google.generativeai as genai
+import google.genai as genai
+from google.genai import types as genai_types
 from PIL import Image
 from drive_uploader import upload_to_drive
 
@@ -285,7 +286,7 @@ logging.basicConfig(
 )
 
 # Configure Gemini
-genai.configure(api_key=GEMINI_API_KEY)
+_gemini_client = genai.Client(api_key=GEMINI_API_KEY)
 
 
 def _normalize_gemini_model_name(raw_name: str) -> str:
@@ -356,26 +357,26 @@ def _build_gemini_models():
     models = []
     for name in unique:
         try:
-            models.append((name, genai.GenerativeModel(name)))
+            pass  # model names only in new SDK
         except Exception as exc:
             logging.warning(f"Gemini model init failed for '{name}': {exc}")
 
     if not models:
         # Last-resort hard fallback so bot still runs.
         fallback = "gemini-2.5-flash"
-        models.append((fallback, genai.GenerativeModel(fallback)))
+        pass
     return models
 
 
-GEMINI_MODELS = _build_gemini_models()
+GEMINI_MODEL_NAMES = ["gemini-2.5-flash", "gemini-2.5-flash-lite", "gemini-2.5-pro"]
 
 
 def generate_with_gemini(contents):
     last_error = None
-    for model_name, model_obj in GEMINI_MODELS:
+    for model_name in GEMINI_MODEL_NAMES:
         try:
             logging.info(f"Gemini generate_content with model={model_name}")
-            return model_obj.generate_content(contents)
+            return _gemini_client.models.generate_content(model=model_name, contents=contents)
         except Exception as exc:
             last_error = exc
             logging.warning(f"Gemini call failed for model={model_name}: {exc}")
@@ -1247,7 +1248,7 @@ async def handle_core_logic(update: Update, prompt_input: str, is_voice: bool = 
              elif file_path.lower().endswith('.pdf'):
                  mime_type = "application/pdf"
                  
-             myfile = genai.upload_file(file_path, mime_type=mime_type)
+             myfile = _gemini_client.files.upload(file=file_path, config=genai_types.UploadFileConfig(mime_type=mime_type))
              caption_text = (prompt_input or "").strip()
              prompt_for_file = intent_prompt
              if caption_text and mime_type != "audio/ogg":
