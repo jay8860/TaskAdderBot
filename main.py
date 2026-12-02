@@ -2091,7 +2091,7 @@ def main():
     logging.info(f"API base URL: {API_BASE_URL}")
     logging.info(f"Tasks API URL: {API_URL}")
     logging.info(f"Employees API URL: {EMPLOYEES_API_URL}")
-    logging.info(f"Gemini model candidates: {[name for name, _ in GEMINI_MODELS]}")
+    logging.info(f"Gemini model candidates: {GEMINI_MODEL_NAMES}")
 
     application = ApplicationBuilder().token(TOKEN).build()
     
