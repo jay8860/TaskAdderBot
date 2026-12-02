@@ -283,6 +283,10 @@ logging.basicConfig(
     format='%(asctime)s - %(name)s - %(levelname)s - %(message)s',
     level=logging.INFO
 )
+# httpx logs full request URLs at INFO, which includes the Telegram bot token
+# (https://api.telegram.org/bot<TOKEN>/...). Keep these libraries quiet.
+for _noisy in ("httpx", "httpcore", "telegram", "telegram.ext", "urllib3", "google", "grpc"):
+    logging.getLogger(_noisy).setLevel(logging.WARNING)
 
 # Configure Gemini
 genai.configure(api_key=GEMINI_API_KEY)
